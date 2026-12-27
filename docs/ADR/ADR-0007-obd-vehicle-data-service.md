@@ -42,7 +42,7 @@ Core supports these transports (data links) and adapter families. The matrix is 
 | ELM327 (generic clone), wireless | Bluetooth Classic (SPP), BLE, WiFi (TCP) | Most cheap clones. WiFi clones default to 192.168.0.10:35000 in most sources, but vendors differ, so the profile sets it. Some factory firmware opens an open AP (`VLINK`, no password), so WiFi must be opt-in and the profile must say so. BLE serial UUIDs vary by clone (a common pair is 0xFFF0/0xFFF1 in third-party code, unverified), so each profile gives them or core discovers a write and notify pair at runtime. |
 | OBDLink (STN, ELM327-compatible) | Per model, to confirm from vendor docs (Bluetooth Classic and BLE are both listed for OBDLink models) | Speaks the ELM327 AT command set plus STN extensions, so it can reuse the ELM327 link client with its own allowlist entries. BLE uses a custom serial service. Its UUIDs are not confirmed. Firmware updates go through the OBDLink app, not core. |
 | ThinkDiag (Thinkcar) | Bluetooth, classic or BLE (unconfirmed) | Pairs with its own app. ELM327 compatibility is not confirmed. Needs a protocol capture before a profile is written. |
-| OpenDIAG | USB CDC (port 0), BLE (Nordic UART Service) | The data link is ELM327 by default and can be switched to SLCAN. The BLE service is `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`, with write `6E400002-…` and notify `6E400003-…` (from `main/transport/ble_uart.c`). Advertised name `OpenDIAG`. The data characteristics require encryption, so the device has to be paired first (ADR-0006). Core never writes the control characteristic `6E400004-…`. |
+| OpenDIAG | USB CDC (port 0), BLE (Nordic UART Service) | The data link is ELM327 by default and can be switched to SLCAN. The BLE service is `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`, with write `6E400002-…` and notify `6E400003-…` (from `main/transport/ble_uart.c`). Advertised name `OpenDIAG`. The data characteristics require encryption, so the device has to be paired first (ADR-0006). Core never writes the control characteristic `6E400004-…`. Implemented as `BleTransport` (see **BLE transport**). |
 | SLCAN (Lawicel) | USB serial, BLE | Raw CAN access. Read-only use only in v1. |
 | J2534 (PassThru) | USB (through the vendor driver) | Loaded at runtime. A Linux arm64 driver zip exists in the workspace. |
 | OP-COM (GM cable), through the OP-COM J2534 driver | USB: FTDI serial (VCP) or D2XX, through the J2534 driver | Raw CAN cable with its own framing. The driver does the ISO 15765 work on the host, so core only calls PassThru. Reaches HS-CAN (OBD pins 6 and 14, 500 kbit/s), MS-CAN (pins 3 and 11) and single-wire CAN (pin 1, 33.3 kbit/s). MS-CAN and single-wire receive was seen on a vehicle (reads only). K-line, J1850 and CH-CAN are not supported. Transmit is off by default (`AllowTransmit=0`). The firmware needs one byte per write and a 1 or 2 ms latency timer. HS-CAN is limited to about 300 frames per second. Tested on one cable (firmware 1.99) on the bench and in a vehicle, reads only. |
@@ -54,6 +54,29 @@ Layering in core, in three independent parts plus the service:
 - **Link protocol:** how commands and replies are framed. One ELM327 text client serves every ELM-based adapter: send a command, read up to the `>` prompt, split the lines, and decode the hex the adapter returns. SLCAN and J2534 are separate link protocols over the same transports. Core does not reimplement the adapter's protocol logic: no OBD protocol search, no ISO-TP or CAN framing, no K-Line initialisation.
 - **Adapter profile:** what differs between vendors, as data. A profile holds the adapter family, the transports it exposes, the device name to match, the BLE service and characteristic UUIDs, init quirks (echo, line feeds, timeouts), and any vendor AT commands to add to the allowlist. Core selects a profile by `core.obd.profile`. It does not branch on vendor names in code. A new ELM-based vendor is a new profile, not new code.
 - **OBD service:** owns one adapter at a time. Polls PIDs, decodes them through vehicle profiles (SoC and similar), and publishes `obd/*` topics. Adapter profiles and vehicle profiles are separate things.
+
+### BLE transport (OpenDIAG)
+
+`BleTransport` (`src/hal/transport/BleTransport`) is a `Transport` that talks to a BLE adapter through BlueZ GATT over the system D-Bus. It uses the object lookup in `src/hal/wireless/BlueZDBusTypes.h`, which the Bluetooth HAL shares. It adds no dependency, since `Qt6::DBus` is already linked.
+
+`open()` runs these steps in order, and each failure returns one reason code:
+1. Find the device by address among BlueZ's managed objects (`device_not_found`).
+2. Require `Paired` (`not_paired`). Core does not start pairing. The user pairs during the adapter's pairing window.
+3. Call `Connect` if the device is not connected (`connect_failed`).
+4. Wait for `ServicesResolved` up to a timeout (`services_not_resolved`).
+5. Find the service and the write and notify characteristics by UUID under that device (`gatt_not_found`).
+6. Start a notification thread, subscribe to `PropertiesChanged` on the notify characteristic, then call `StartNotify` (`subscribe_failed`, `notify_failed`).
+
+Notifications are queued on the notification thread, so `read()` never runs D-Bus code. Writes use `WriteValue` with type `command` (write without response) when the profile says `without_response`. `close()` stops notifications and calls `Disconnect`.
+
+OpenDIAG firmware constraints (`opendiag-firmware`, `main/transport/ble_uart.c` and `docs/manual.md`):
+- Pairing is Just Works, with LE Secure Connections and bonding. There is no PIN.
+- Pairing is accepted only while the adapter's 60-second pairing window is open. The window opens when the button is held for about 2 seconds. Outside it, an unbonded peer is dropped before it can pair.
+- The adapter stays silent until its first pairing. After that it advertises only to bonded identity addresses. A bond that one side has forgotten fails encryption, and recovery is to forget the device on both sides and pair again.
+- If a phone re-pairs while the window is open, the adapter deletes its old bond. Outside the window it refuses re-pairing.
+- Notifications are split to the negotiated MTU minus 3.
+- The adapter has one data link, and the first client to connect gets it. A BLE session gets no replies while a USB session holds the link. The adapter resets to ELM327 defaults on each disconnect, which the init sequence covers.
+- The control characteristic `6E400004-…` is never written. Profile validation refuses it for both write and notify.
 
 ### Adapter profiles: built-in and custom
 
@@ -89,10 +112,23 @@ Selection: `core.obd.profile` names a built-in or custom id. A custom profile wh
 ### Read-only policy
 
 Read-only is the default, and it is enforced by an allowlist, not by convention:
-- Only AT commands needed for setup and mode 01/09 reads are allowed.
+- The allowlist has three parts: the setup AT commands (`ATZ ATI ATE0 ATE1 ATL0 ATL1 ATS0 ATH0 ATRV ATDP ATDPN`), mode 01 PID reads (`01xx`), and trouble-code reads in mode 03 (stored) and mode 07 (pending). Mode 09 is not allowed yet. Anything else is refused with `command_not_allowed` before any byte is sent.
 - Any command that changes pins, voltages, programmable parameters or the adapter's mode is refused before it is sent. This includes the OpenDIAG pin-control and boost commands, and the J2534 pass-through mode switch.
-- Writes (for example clearing trouble codes) need a separate capability and are refused while the vehicle is driving.
+- Writes (for example clearing trouble codes, mode 04) need a separate capability and are refused while the vehicle is driving. Until that exists, mode 04 is refused by the allowlist.
 - OP-COM: core never sets the driver's `AllowTransmit` to 1 on its own, and never sends the bootloader protocol (`C1` probe) or changes the adapter's firmware. The OP-COM bench notes say the firmware update path was never sent.
+
+### Trouble codes (DTC)
+
+Stored and pending trouble codes are read with modes 03 and 07. These reads are read-only and go through the same allowlist and link as PID reads.
+
+- Request: topic `obd/dtc/request`, payload `{"kind": "stored"}` or `{"kind": "pending"}`.
+- Result: topic `obd/dtc/result`, payload `{kind, codes, count, reason, timestampMs}`. `codes` holds strings such as `P0133`. `reason` is empty on success.
+- A request that cannot run is answered at once in the same shape. `reason` is `invalid_kind`, `obd_disabled` (no OBD service is configured) or `obd_not_running` (the service is stopped).
+- A link failure during a read publishes the link's reason, or `no_reply`, and triggers the bounded reconnect. An adapter `NO DATA` is a success with an empty `codes` list.
+
+Decoding: the response bytes are joined across lines. `0000` is padding and is dropped. An odd byte count is refused. The top two bits of the first byte select P, C, B or U. Bits 5 and 4 give the first digit, the low nibble gives the second digit, and the second byte gives the last two hex digits.
+
+Limits: decoding assumes the ELM327 layout for modes 03 and 07 with no count byte, and it does not handle ISO-TP multi-frame replies. Neither has been checked against a captured vehicle reply.
 
 ### Integration with the Rust code
 
@@ -111,7 +147,7 @@ The spike proves the transport and the read path end to end, with no writes and 
 - Read PIDs 0x0D (vehicle speed) and 0x42 (control module voltage) in mode 01.
 - Publish `obd/state` and `obd/pid` topics, and reject any command outside the read-only allowlist.
 
-The SoC profile and BLE transport come after the spike.
+The SoC profile comes after the spike. Trouble-code reads and the BLE transport have since been added (see **Trouble codes (DTC)** and **BLE transport**).
 
 ## Options Considered
 
@@ -163,6 +199,7 @@ Failure modes:
 - **Adapter disconnects mid-poll:** bounded reconnect with backoff. Each attempt logs a reason code.
 - **Malformed adapter response:** parsed and validated before publishing. Invalid values are dropped and counted.
 - **Disallowed command requested:** refused before any byte is sent, with reason `command_not_allowed`.
+- **BLE peer not paired, or keys out of step:** `open` refuses with `not_paired`, or fails at connect, service discovery or notify, and logs which step failed. The adapter drops an uninvited peer before it can pair.
 - **Write requested while driving:** refused before any byte is sent, with reason `driving_state_blocked`.
 - **Stale value:** each `obd/*` value carries a timestamp. Publishing stops once the source is older than `stale_after_ms`. The last value is never presented as current.
 
@@ -176,7 +213,7 @@ Degradation: when OBD is unavailable, core behaves as it does today. No feature 
 
 Repositories and modules:
 - `src/crankshaft-core`: a transport port, the framers, the OBD service, WebSocket topics in `WebSocketServer`, and the allowlist.
-- `CMakeLists.txt` and packaging lists: serial access, BLE (BlueZ) and the J2534 loader.
+- `CMakeLists.txt` and packaging lists: serial access and the J2534 loader. BLE uses `Qt6::DBus`, which is already linked for the Bluetooth HAL.
 - `opendiag` (reference only): `OpenCarDev-Diag/crates/android/src/elm327.rs`, `opendiag-cli/src/link.rs`, and the firmware docs under `opendiag-firmware/docs/`.
 
 Proposed config keys (defaults in brackets):
@@ -185,20 +222,22 @@ Proposed config keys (defaults in brackets):
 - `core.obd.profile` ["none"]: adapter profile id, built-in (`generic-elm327`, `opendiag`) or custom. Each profile names its family and transports, so `adapter` and `transport` must agree with it or the service refuses to start.
 - `core.obd.custom_profiles_dir` [""]: directory of custom profile JSON files. Empty disables custom profiles. Operator guidance: put one `.json` file per adapter in the directory, then restart core. Invalid files are skipped and logged.
 - `core.obd.wifi_enabled` [false]: allows WiFi (TCP) adapter transports. Off by default because some clone firmware opens an open AP.
-- `core.obd.transport` ["none"]: `usb`, `ble`, `wifi`, or `none`
-- `core.obd.device` [""]: serial device path, BLE address, or `host:port`
+- `core.obd.transport` ["none"]: `usb` and `ble` are implemented. `wifi` is refused with `transport_not_implemented`. `none` disables OBD.
+- `core.obd.device` [""]: the serial device path for `usb`, or the BLE address for `ble`. Use the address BlueZ shows after pairing. `host:port` is reserved for WiFi.
 - `core.obd.baud_rate` [38400]: serial speed for USB adapters. Must be one the serial transport accepts.
 - `core.obd.poll_interval_ms` [1000]
 - `core.obd.stale_after_ms` [5000]
 - `core.obd.reconnect_max_attempts` [5]
 - `core.obd.writes_enabled` [false]
 
-Topics (proposed): `obd/state`, `obd/pid`, `obd/soc`, `obd/dtc/request`, `obd/dtc/result`, `obd/command_rejected`, `obd/discovery/request`, `obd/discovery/result`.
+Topics. Implemented: `obd/state`, `obd/pid`, `obd/dtc/request`, `obd/dtc/result`. Not yet implemented: `obd/soc`, `obd/command_rejected`, `obd/discovery/request`, `obd/discovery/result`.
 
 ## Validation
 
 - Unit tests for each framer: ELM327 prompt and line handling, SLCAN frame parsing, and malformed input.
-- Allowlist tests: every disallowed command is refused before any bytes are sent.
+- Allowlist tests: every disallowed command is refused before any bytes are sent. Modes 03 and 07 are allowed, and mode 04 is refused.
+- DTC tests: the decoder (prefixes, padding, odd byte counts), the request refusals (`invalid_kind`, `obd_disabled`, `obd_not_running`), and reads through a scripted transport (success, NO DATA, `?`, link lost).
+- BLE tests: device and GATT lookup on a synthetic BlueZ object tree, the notification buffer, and a closed transport refusing I/O. No test has run against an adapter.
 - Custom profile tests: a valid file loads; a bad UUID, a write-class `allow` entry, the control characteristic, or a transport mismatch is refused, and nothing from a refused file is applied.
 - Discovery tests: a fake GATT tree produces the expected services and properties, and discovery sends no writes.
 - Contract tests: positive path, unknown topic, and a capability-gated write.
@@ -218,6 +257,9 @@ Topics (proposed): `obd/state`, `obd/pid`, `obd/soc`, `obd/dtc/request`, `obd/dt
 - ThinkDiag: does it speak ELM327 at all? Get a Bluetooth capture or the vendor's protocol docs before writing a profile. If it does not, it is out of scope for the link-protocol layer.
 - Generic clones: which BLE UUIDs, and does the target clone use Bluetooth Classic SPP or BLE? Each profile needs a real device to test against.
 - WiFi clones: is the open AP acceptable for an in-car system? If not, WiFi stays off by default and is only enabled by an explicit profile.
+- BLE while a USB session holds the link: the read times out with no reason of its own. Decide whether core should report a `link_busy` reason.
+- BLE address: does BlueZ show the adapter's identity address after pairing, so that `core.obd.device` can come from `bluetoothctl devices`? Not checked on a Pi yet.
+- Trouble codes: confirm the response layout for modes 03 and 07 (count byte, ISO-TP multi-frame) against a vehicle capture.
 - Decided: the OP-COM is reached through the OP-COM J2534 driver (its ISO 15765 engine runs on the host, so core only calls PassThru). Core does not reimplement its framing or ISO-TP. The driver's Linux packages (armhf and arm64) still need a test on the Pi before this is relied on.
 
 ## References

@@ -48,7 +48,7 @@ Adapter-specific details are profile data, not code (ADR-0007, "Adapter profiles
 Status of the adapters listed in ADR-0007:
 
 - Generic ELM327 over USB serial, Bluetooth Classic SPP, BLE and WiFi TCP: transport and link protocol known; the baud rate and BLE UUIDs must be set per device.
-- OpenDIAG over USB CDC and BLE: UUIDs confirmed from firmware source.
+- OpenDIAG over USB CDC and BLE: UUIDs confirmed from firmware source. The BLE transport is written but has not run against an adapter. BLE pairing needs the firmware's pairing window (hold the button about 2 s, 60 s window). See ADR-0007, "BLE transport".
 - OBDLink: ELM327-compatible with STN extensions; its UUIDs are not confirmed.
 - ThinkDiag: ELM327 support not confirmed. It needs a protocol capture before a profile is written.
 - SLCAN and J2534: separate link protocols, not yet implemented in core.
@@ -56,8 +56,13 @@ Status of the adapters listed in ADR-0007:
 
 Code status (core, branch `feature/obd-elm327-link`, branched from `develop`):
 
-- Done: the ELM327 link (`src/hal/obd/Elm327Link`, `Elm327Framer`) with the read-only allowlist, `TcpTransport` (`src/hal/transport/TcpTransport`), the USB serial transport (`UARTTransport`, termios), the mode 01 reader for PIDs 0x0D and 0x42 (`src/hal/obd/ObdMode01`), and the OBD service (`src/services/obd/ObdService`). The service publishes `obd/state` and `obd/pid`, runs on a worker thread, and starts only when `core.obd.enabled` is set. Only `elm327` over `usb` is accepted. All of these have tests.
-- Not done (outside the first spike): bounded reconnect, the profile loader, `obd/discovery/*`, `obd/dtc/*`, SoC, BLE and WiFi transports in the OBD path, and the OP-COM J2534 transport.
+- Done: the ELM327 link (`src/hal/obd/Elm327Link`, `Elm327Framer`) with the read-only allowlist, `TcpTransport` (`src/hal/transport/TcpTransport`), the USB serial transport (`UARTTransport`, termios), the mode 01 reader for PIDs 0x0D and 0x42 (`src/hal/obd/ObdMode01`), and the OBD service (`src/services/obd/ObdService`). The service publishes `obd/state` and `obd/pid`, runs on a worker thread, and starts only when `core.obd.enabled` is set.
+- Done: the profile loader and selection (`src/services/obd/ObdProfile`). Built-in `generic-elm327` (usb) and `opendiag` (usb and BLE), and custom JSON profiles from `core.obd.custom_profiles_dir`. Validation refuses bad UUIDs, the `6E400004` control characteristic, transport mismatches, unknown fields, and any non-empty `allow` list (`allow_not_supported`).
+- Done: bounded reconnect (`core.obd.reconnect_max_attempts`, backoff capped at 8 s, each attempt logs a reason code) and stale readings (`core.obd.stale_after_ms`).
+- Done: trouble-code reads, mode 03 (stored) and mode 07 (pending), through `obd/dtc/request` and `obd/dtc/result`. Mode 04 stays refused. No captured adapter or vehicle replies exist yet, so the decoder is tested on fixtures only.
+- Done: the BLE transport (`src/hal/transport/BleTransport`), which talks to OpenDIAG through BlueZ GATT. It requires a paired device, and pairing is accepted only while the adapter's pairing window is open. The device lookup is shared with the Bluetooth HAL through `src/hal/wireless/BlueZDBusTypes.h`. Tested on a synthetic BlueZ tree only.
+- Service start is gated: the profile must resolve, its family must match `core.obd.adapter`, and its transports must include `core.obd.transport`. `usb` and `ble` are implemented. WiFi is refused with `transport_not_implemented`.
+- Not done: `obd/discovery/*`, `obd/soc`, the WiFi transport, the OP-COM J2534 transport, and a `link_busy` reason for a BLE session while a USB session holds the link. Discovery can now build on the BLE transport. The BLE and WiFi items need hardware. SoC needs a decision on its read path and vehicle evidence.
 - `UARTTransport` tests cover the baud rate, not parity or data bits. A pty driver fixes data bits at 8 and clears PARENB on readback, so those settings can't be checked on a pty.
 - The manual SoC spike was removed, so no `core.ev_soc_spike.*` keys exist.
 
@@ -82,7 +87,7 @@ These are copied from `opendiag/agent.md` and adapted to core's C++ code. The tr
   - `BUILD_DIR=$HOME/build-core BUILD_TESTS=ON CODE_QUALITY=ON FORMAT_CHECK=OFF WITH_AASDK=1 VERSION=0.0.0-dev ./build.sh --clean`
   - The test binary is `$HOME/build-core/tests/crankshaft-core-tests`. Run it directly to get per-test output.
 - From Git Bash, set `MSYS_NO_PATHCONV=1` before `wsl.exe`, or Git Bash rewrites `/mnt/c/...` paths. Long runs go in the background, with the log in the scratchpad.
-- Baseline on `feature/obd-elm327-link`: 155 tests, 154 pass, 1 skipped (`AudioRouterTest.InitializeReturnsFalseAfterBackendDisappearsAndShutdown`, which was already skipped before the OBD work).
+- Baseline on `feature/obd-elm327-link` (commit `53d980c`): 219 tests, 218 pass, 1 skipped (`AudioRouterTest.InitializeReturnsFalseAfterBackendDisappearsAndShutdown`, which was already skipped before the OBD work).
 - `build.sh`'s format check runs `git diff --exit-code` on the working tree, so it fails on any uncommitted change. Run it with `FORMAT_CHECK=OFF` for uncommitted work, and check formatting separately with clang-format.
 - Core has no `.clang-format`. Match the surrounding code's style.
 - The Docker-in-WSL rule in `opendiag/agent.md` applies to the OpenDIAG repos only.

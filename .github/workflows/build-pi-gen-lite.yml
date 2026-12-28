@@ -89,7 +89,8 @@ permissions:
 
 jobs:
   build-lite-images:
-    runs-on: ubuntu-latest
+    # qemu-user-static is not packaged on ubuntu-26.04 (ubuntu-latest), so pin the 24.04 image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
